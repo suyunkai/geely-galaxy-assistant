@@ -915,6 +915,132 @@ class UserInfo {
     }
 
 
+    // 新网关(galaxy-api-gw-toc) POST 签名头
+    getGwPostHeader(path, body) {
+        const crypto = require('crypto');
+        const key = 2044533061;
+        const secret = 'MhBcZGpw8NBdASEzWmDmSfbC9uvWlekI';
+        const date = new Date().toUTCString();
+        const timestamp = String(Date.parse(date));
+        const nonce = this.generateUUID();
+        const accept = 'application/json; charset=utf-8';
+        const contentType = 'application/json; charset=utf-8';
+        const contentMd5 = crypto.createHash('md5').update(Buffer.from(body, 'utf8')).digest('base64');
+        const headerNames = ['token', 'x-ca-appcode', 'x-ca-key', 'x-ca-nonce', 'x-ca-timestamp'];
+        const headerValues = {
+            'token': this.token,
+            'x-ca-appcode': 'SWGeelyCode',
+            'x-ca-key': String(key),
+            'x-ca-nonce': nonce,
+            'x-ca-timestamp': timestamp,
+        };
+        const ee = `POST\n${accept}\n${contentMd5}\n${contentType}\n${date}\n` +
+            headerNames.map(name => `${name}:${headerValues[name]}\n`).join('') +
+            path;
+        const signature = crypto.createHmac('sha256', secret).update(ee).digest('base64');
+        return {
+            'host': 'galaxy-api-gw-toc.geely.com',
+            'date': date,
+            'x-ca-signature': signature,
+            'x-ca-appcode': 'SWGeelyCode',
+            'x-ca-nonce': nonce,
+            'x-ca-key': String(key),
+            'x-ca-timestamp': timestamp,
+            'x-ca-signature-headers': headerNames.join(','),
+            'token': this.token,
+            'ca_version': '1',
+            'accept': accept,
+            'usetoken': '1',
+            'content-md5': contentMd5,
+            'x-refresh-token': 'true',
+            'user-agent': 'ALIYUN-ANDROID-UA',
+            'deviceSN': this.deviceSN,
+            'txCookie': '',
+            'appId': 'galaxy-app',
+            'appVersion': '1.55.0',
+            'platform': 'Android',
+            'Cache-Control': 'no-cache',
+            'content-type': contentType,
+            'sweet_security_info': '{"appVersion":"1.27.0","platform":"android"}',
+            'methodType': '3',
+            'use_security': 'true',
+            'gl_dev_id': this.deviceSN,
+            'gl_dev_model': 'Android',
+            'gl_dev_brand': 'Android',
+            'gl_dev_platform': 'android',
+            'gl_app_version': '1.55.0',
+            'gl_os_version': '16',
+            'gl_app_build': '155000155',
+        };
+    }
+
+    // 社区内容点赞（签到前置任务）
+    async communityLike() {
+        try {
+            const listPath = '/app/v1/channel/queryContent';
+            const listBody = JSON.stringify({ channelId: 1111, pageNum: 1, pageSize: 10 });
+            let listOptions = {
+                url: `https://galaxy-api-gw-toc.geely.com${listPath}`,
+                headers: this.getGwPostHeader(listPath, listBody),
+                body: listBody,
+            };
+            let listResult = await httpRequest(listOptions);
+            if (!listResult || listResult.code != 0) {
+                $.DoubleLog(`❌ ${getFormattedTimestamp()} 获取社区内容列表失败！`);
+                console.log("⚠️失败原因:", listResult);
+                return false;
+            }
+            const blocks = (listResult.data && listResult.data.list) || [];
+            let target = null;
+            for (const block of blocks) {
+                for (const item of block.communityContents || []) {
+                    if (!item) continue;
+                    let id = '', kind = '', title = '';
+                    if (item.dynamic && item.dynamic.id) {
+                        id = item.dynamic.id;
+                        kind = 'dynamic';
+                        title = String(item.dynamic.content || '').replace(/\s+/g, ' ').slice(0, 20);
+                    } else if (item.longtext && item.longtext.id) {
+                        id = item.longtext.id;
+                        kind = 'longtext';
+                        title = String(item.longtext.title || '').slice(0, 20);
+                    } else if (item.video && item.video.id) {
+                        id = item.video.id;
+                        kind = 'video';
+                        title = String(item.video.title || '').slice(0, 20);
+                    }
+                    if (id && !target && item.isUpvote !== true) {
+                        target = { id, kind, title };
+                    }
+                }
+            }
+            if (!target) {
+                $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 未找到未点赞的社区内容，跳过点赞`);
+                return false;
+            }
+            $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 社区点赞任务: 选中 ${target.kind} id=${target.id} ${target.title}`);
+            const likePath = '/h5/v1/square/content/createUpvote';
+            const likeBody = JSON.stringify({ id: target.id });
+            let likeOptions = {
+                url: `https://galaxy-api-gw-toc.geely.com${likePath}`,
+                headers: this.getGwPostHeader(likePath, likeBody),
+                body: likeBody,
+            };
+            let likeResult = await httpRequest(likeOptions);
+            if (likeResult && (likeResult.code == 0 || likeResult.code === 'success' || likeResult.success === true)) {
+                $.DoubleLog(`✅ ${getFormattedTimestamp()} 社区点赞成功！id=${target.id}`);
+                return true;
+            } else {
+                $.DoubleLog(`❌ ${getFormattedTimestamp()} 社区点赞失败！`);
+                console.log("⚠️失败原因:", likeResult);
+                return false;
+            }
+        } catch (e) {
+            console.log(e);
+            return false;
+        }
+    }
+
     // 签到状态查询函数
     async signstate() {
         try {
@@ -951,7 +1077,10 @@ class UserInfo {
     //签到函数
     async sign() {
         try {
-            // 先检查签到状态
+            // 签到前先完成社区内容点赞任务
+            await this.communityLike();
+
+            // 再检查签到状态
             const hasSignedToday = await this.signstate();
             if (hasSignedToday) {
                 // 即使已经签到，也查询一下积分
