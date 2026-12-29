@@ -915,6 +915,155 @@ class UserInfo {
     }
 
 
+    // 新网关(galaxy-api-gw-toc) POST 签名头
+    getGwPostHeader(path, body) {
+        const crypto = require('crypto');
+        const key = 2044533061;
+        const secret = 'MhBcZGpw8NBdASEzWmDmSfbC9uvWlekI';
+        const date = new Date().toUTCString();
+        const timestamp = String(Date.parse(date));
+        const nonce = this.generateUUID();
+        const accept = 'application/json; charset=utf-8';
+        const contentType = 'application/json; charset=utf-8';
+        const contentMd5 = crypto.createHash('md5').update(Buffer.from(body, 'utf8')).digest('base64');
+        const headerNames = ['token', 'x-ca-appcode', 'x-ca-key', 'x-ca-nonce', 'x-ca-timestamp'];
+        const headerValues = {
+            'token': this.token,
+            'x-ca-appcode': 'SWGeelyCode',
+            'x-ca-key': String(key),
+            'x-ca-nonce': nonce,
+            'x-ca-timestamp': timestamp,
+        };
+        const ee = `POST\n${accept}\n${contentMd5}\n${contentType}\n${date}\n` +
+            headerNames.map(name => `${name}:${headerValues[name]}\n`).join('') +
+            path;
+        const signature = crypto.createHmac('sha256', secret).update(ee).digest('base64');
+        return {
+            'host': 'galaxy-api-gw-toc.geely.com',
+            'date': date,
+            'x-ca-signature': signature,
+            'x-ca-appcode': 'SWGeelyCode',
+            'x-ca-nonce': nonce,
+            'x-ca-key': String(key),
+            'x-ca-timestamp': timestamp,
+            'x-ca-signature-headers': headerNames.join(','),
+            'token': this.token,
+            'ca_version': '1',
+            'accept': accept,
+            'usetoken': '1',
+            'content-md5': contentMd5,
+            'x-refresh-token': 'true',
+            'user-agent': 'ALIYUN-ANDROID-UA',
+            'deviceSN': this.deviceSN,
+            'txCookie': '',
+            'appId': 'galaxy-app',
+            'appVersion': '1.55.0',
+            'platform': 'Android',
+            'Cache-Control': 'no-cache',
+            'content-type': contentType,
+            'sweet_security_info': '{"appVersion":"1.27.0","platform":"android"}',
+            'methodType': '3',
+            'use_security': 'true',
+            'gl_dev_id': this.deviceSN,
+            'gl_dev_model': 'Android',
+            'gl_dev_brand': 'Android',
+            'gl_dev_platform': 'android',
+            'gl_app_version': '1.55.0',
+            'gl_os_version': '16',
+            'gl_app_build': '155000155',
+        };
+    }
+
+    // 社区内容点赞（签到前置任务）
+    async communityLike() {
+        try {
+            const maxPages = Math.max(1, Math.min(Number(process.env.JLYH_LIKE_MAX_PAGES || 5), 10));
+            const tried = new Set();
+            for (let attempt = 1; attempt <= 3; attempt++) {
+                let target = null;
+                for (let pageNum = 1; pageNum <= maxPages && !target; pageNum++) {
+                    const listPath = '/app/v1/channel/queryContent';
+                    const listBody = JSON.stringify({ channelId: 1111, pageNum, pageSize: 10 });
+                    let listOptions = {
+                        url: `https://galaxy-api-gw-toc.geely.com${listPath}`,
+                        headers: this.getGwPostHeader(listPath, listBody),
+                        body: listBody,
+                    };
+                    let listResult = await httpRequest(listOptions);
+                    if (!listResult || listResult.code != 0) {
+                        $.DoubleLog(`❌ ${getFormattedTimestamp()} 获取社区内容列表失败！page=${pageNum}`);
+                        console.log("⚠️失败原因:", listResult);
+                        return false;
+                    }
+                    const data = listResult.data || {};
+                    const blocks = data.list || [];
+                    let contentCount = 0;
+                    let unlikedCount = 0;
+                    for (const block of blocks) {
+                        for (const item of block.communityContents || []) {
+                            if (!item) continue;
+                            let id = '', kind = '', title = '';
+                            if (item.dynamic && item.dynamic.id) {
+                                id = item.dynamic.id;
+                                kind = 'dynamic';
+                                title = String(item.dynamic.content || '').replace(/\s+/g, ' ').slice(0, 20);
+                            } else if (item.longtext && item.longtext.id) {
+                                id = item.longtext.id;
+                                kind = 'longtext';
+                                title = String(item.longtext.title || '').slice(0, 20);
+                            } else if (item.video && item.video.id) {
+                                id = item.video.id;
+                                kind = 'video';
+                                title = String(item.video.title || '').slice(0, 20);
+                            }
+                            if (!id) continue;
+                            contentCount++;
+                            if (item.isUpvote !== true && !tried.has(String(id))) {
+                                unlikedCount++;
+                                if (!target) target = { id, kind, title };
+                            }
+                        }
+                    }
+                    $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 社区内容第${pageNum}页: 内容=${contentCount} 未点赞=${unlikedCount}`);
+                    const totalPages = Number(data.pages) || 0;
+                    if (totalPages && pageNum >= totalPages) break;
+                }
+                if (!target) {
+                    $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 未找到未点赞的社区内容，跳过点赞`);
+                    return false;
+                }
+                tried.add(String(target.id));
+                $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 社区点赞任务: 选中 ${target.kind} id=${target.id} ${target.title}`);
+                const likePath = '/h5/v1/square/content/createUpvote';
+                const likeBody = JSON.stringify({ id: target.id });
+                let likeOptions = {
+                    url: `https://galaxy-api-gw-toc.geely.com${likePath}`,
+                    headers: this.getGwPostHeader(likePath, likeBody),
+                    body: likeBody,
+                };
+                let likeResult = await httpRequest(likeOptions);
+                if (likeResult && (likeResult.code == 0 || likeResult.code === 'success' || likeResult.success === true)) {
+                    $.DoubleLog(`✅ ${getFormattedTimestamp()} 社区点赞成功！id=${target.id}`);
+                    return true;
+                }
+                const likeMsg = (likeResult && (likeResult.msg || likeResult.message)) || '';
+                const alreadyLiked = String(likeResult && likeResult.code) === 'C00010' || /刷新后重试|已点赞/.test(likeMsg);
+                if (alreadyLiked && attempt < 3) {
+                    $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 点赞返回需刷新重试，刷新列表换一条重试（第${attempt}次，跳过 id=${target.id}）...`);
+                    await $.wait(600);
+                    continue;
+                }
+                $.DoubleLog(`❌ ${getFormattedTimestamp()} 社区点赞失败！`);
+                console.log("⚠️失败原因:", likeResult);
+                return false;
+            }
+            return false;
+        } catch (e) {
+            console.log(e);
+            return false;
+        }
+    }
+
     // 签到状态查询函数
     async signstate() {
         try {
@@ -951,7 +1100,7 @@ class UserInfo {
     //签到函数
     async sign() {
         try {
-            // 先检查签到状态
+            // 先检查签到状态：今天已签到就跳过点赞和签到请求，减少不必要动作
             const hasSignedToday = await this.signstate();
             if (hasSignedToday) {
                 // 即使已经签到，也查询一下积分
@@ -959,27 +1108,43 @@ class UserInfo {
                 return;
             }
 
+            // 未签到时先完成社区内容点赞任务
+            await this.communityLike();
+
             // 准备请求体
             const body = {
                 "signType": 0
             };
-
-            // 使用getPostHeader生成请求头
-            let options = {
+            const buildSignOptions = () => ({
                 url: `https://galaxy-app.geely.com/app/v1/sign/add`,
                 headers: this.getPostHeader(204453306, `/app/v1/sign/add`, JSON.stringify(body)),
                 body: JSON.stringify(body)
-            };
+            });
 
             // 执行签到请求
-            let result = await httpRequest(options);
-            
+            let result = await httpRequest(buildSignOptions());
+
+            // 服务端提示需先完成社区点赞时，稍等重试一次
+            const signMsg = (result && (result.msg || result.message)) || '';
+            const needLike = result && result.code != 0 && (result.code === 'USER_SIGN_000026' || /社区|点赞/.test(signMsg));
+            if (needLike) {
+                $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 签到提示需先完成社区点赞，稍后重试一次...`);
+                await $.wait(1200);
+                result = await httpRequest(buildSignOptions());
+            }
+
             // 检查返回结果
-            if (result.code == 0) {
+            const finalMsg = (result && (result.msg || result.message)) || '';
+            const isSuccess = result && (result.code == 0 || result.code === 'success' || result.success === true);
+            const isAlreadySigned = result && result.code != 0 && (result.code === 'USER_SIGN_000012' || /已签到/.test(finalMsg));
+            if (isSuccess) {
                 $.DoubleLog(`✅ ${getFormattedTimestamp()} 签到成功！`);
                 // 签到成功后查询积分
                 await this.points();
                 Notify = 1;
+            } else if (isAlreadySigned) {
+                $.DoubleLog(`ℹ️ ${getFormattedTimestamp()} 服务端提示今日已签到`);
+                await this.points();
             } else {
                 $.DoubleLog(`❌ ${getFormattedTimestamp()} 签到失败！`);
                 console.log("⚠️失败原因:", result);
@@ -989,7 +1154,7 @@ class UserInfo {
             console.log(e);
         }
     }
-    
+
 
     //打开哨兵模式函数
     async opensentry() {
